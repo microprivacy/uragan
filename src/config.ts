@@ -95,7 +95,7 @@ export function parseChain(v: string): number {
     const names = Object.values(CHAINS)
       .map((c) => c.name.toLowerCase())
       .join(', ')
-    throw new UsageError(`unknown chain '${v}' -- ${names}, or a chain id`)
+    throw new UsageError(`unknown chain '${v}'; use ${names} or a chain ID`)
   }
   return Number(hit[0])
 }
@@ -116,7 +116,7 @@ export function rpcUrl(chain?: number): string {
     const known = Object.entries(CHAINS)
       .map(([id, c]) => `${c.name} (${id})`)
       .join(', ')
-    throw new UsageError(`no default RPC for chain ${chain} -- supported: ${known}, or pass --rpc-url`)
+    throw new UsageError(`no default RPC for chain ${chain}; use --rpc-url or ${known}`)
   }
   return url
 }

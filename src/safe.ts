@@ -85,7 +85,7 @@ export async function safeQueue(net: RpcClient, chainId: number, safe: string): 
     `${SERVICE}/${prefix}/api/v1/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=100`
   while (url) {
     const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-    if (!res.ok) throw new Error(`the Safe Transaction Service would not list the Safe's queue (HTTP ${res.status})`)
+    if (!res.ok) throw new Error(`Safe queue unavailable (HTTP ${res.status})`)
     const page = (await res.json()) as {
       next: string | null
       results: { nonce: string | number; data: string | null }[]
@@ -123,7 +123,7 @@ export async function prepareSafeTx(
 ): Promise<{ typed: TypedData; safeTxHash: string }> {
   const data = `0x${bytesToHex(call.data)}`
   const sim = await net.dryRun({ from: safe, to: call.to, value: call.value, data })
-  if (!sim.success) throw new UsageError(`executed by the Safe, the call would revert: ${sim.reason}`)
+  if (!sim.success) throw new UsageError(`Safe call would revert: ${sim.reason}`)
   const hash = await read(net, safe, SAFE.getTransactionHash, {
     to: call.to,
     value: call.value,
@@ -172,14 +172,13 @@ export async function proposeSafeTx(o: {
   const prefix = safePrefix(o.chainId)
   const { typed, safeTxHash } = await prepareSafeTx(o.net, o.chainId, o.safe, o.call, o.nonce)
   let signature = await o.signer.signTyped(typed)
-  if (!/^0x[0-9a-fA-F]{130}$/.test(signature))
-    throw new Error(`the signer returned a malformed signature: ${signature}`)
+  if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error('invalid Safe signature')
   // Some hardware wallets return v as 0/1; a Safe reads v above 30 as an eth_sign signature.
   const v = Number.parseInt(signature.slice(-2), 16)
   if (v < 27) signature = `${signature.slice(0, -2)}${(v + 27).toString(16)}`
   const signedBy = recoverAddressTyped(signature, typed as never)
   if (signedBy.toLowerCase() !== o.signer.address.toLowerCase()) {
-    throw new Error(`the SafeTx came back signed by ${signedBy}, not ${o.signer.address}`)
+    throw new Error(`Safe signer mismatch: got ${signedBy}, expected ${o.signer.address}`)
   }
 
   const { to, value, data, operation, safeTxGas, baseGas, gasPrice, nonce } = typed.message
@@ -207,14 +206,14 @@ export async function proposeSafeTx(o: {
   // limits) come back as HTML; read text so those still say something useful.
   const text = await res.text()
   if (!res.ok) {
-    let why = text.slice(0, 300)
+    let why = text
     try {
       const json = JSON.parse(text) as { message?: string; detail?: string }
       why = json.message ?? json.detail ?? text
     } catch {
       // not JSON; the raw text it is
     }
-    throw new Error(`the Safe Transaction Service refused the proposal (HTTP ${res.status}): ${why}`)
+    throw new Error(`Safe proposal rejected (HTTP ${res.status}): ${String(why).slice(0, 300)}`)
   }
   return { safeTxHash, queue: `https://app.safe.global/transactions/queue?safe=${prefix}:${o.safe}` }
 }

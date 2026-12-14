@@ -118,14 +118,11 @@ export async function switchChain(net: RpcClient, chainId: number): Promise<void
   const was = Number(await net.chainId())
   if (was === chainId) return
   const want = `${chainName(chainId)} (${chainId})`
-  process.stderr.write(`asking ${urlOf(net)} to switch from ${chainName(was)} to ${want}\n`)
+  process.stderr.write(`Switching wallet to ${want}\n`)
   try {
     await net.call('wallet_switchEthereumChain', { chainId: `0x${chainId.toString(16)}` })
   } catch (e) {
-    throw new UsageError(
-      `${urlOf(net)} is on ${chainName(was)} (${was}), not ${want}, and would not switch: ${(e as Error).message}\n` +
-        `  switch it yourself, or use an RPC for ${chainName(chainId)}`,
-    )
+    throw new UsageError(`cannot switch ${urlOf(net)} from ${chainName(was)} to ${want}: ${(e as Error).message}`)
   }
   const got = Number(await net.chainId())
   if (got !== chainId) throw new UsageError(`${urlOf(net)} is still on ${chainName(got)} (${got}), not ${want}`)
@@ -134,9 +131,7 @@ export async function switchChain(net: RpcClient, chainId: number): Promise<void
 export async function assertChain(net: RpcClient, chainId: number): Promise<void> {
   const got = Number(await net.chainId())
   if (got !== chainId) {
-    throw new UsageError(
-      `${urlOf(net)} is on ${chainName(got)} (${got}), not ${chainName(chainId)} (${chainId}) -- use an RPC for ${chainName(chainId)}`,
-    )
+    throw new UsageError(`${urlOf(net)} is on ${chainName(got)} (${got}), expected ${chainName(chainId)} (${chainId})`)
   }
 }
 
@@ -397,7 +392,7 @@ export async function syncLeaves(net: RpcClient, pool: Pool, log: (s: string) =>
   /** Scan from `start` toward the head until every leaf below `want` is held. */
   const scan = async (start: number) => {
     if (have >= want || start > head) return
-    log(`syncing ${want - have} leaves from block ${start} (${SYNC_CONCURRENCY} ranges at a time)`)
+    log(`Syncing ${want - have} leaves from block ${start}`)
     const pending: Range[] = []
     let cursor = start
     const nextRange = (): Range | undefined => {
@@ -440,7 +435,8 @@ export async function syncLeaves(net: RpcClient, pool: Pool, log: (s: string) =>
           if (isTransientRpcError(e) && workers > 1) {
             pending.unshift(r)
             workers = Math.max(1, workers >> 1)
-            process.stderr.write(`\n  the RPC is rate-limiting; slowing to ${workers} request(s) at a time\n`)
+            if (process.stderr.isTTY) process.stderr.write('\r\x1b[K')
+            log(`RPC throttled. Concurrency: ${workers}`)
             if (id >= workers) return
             continue
           }
@@ -455,20 +451,14 @@ export async function syncLeaves(net: RpcClient, pool: Pool, log: (s: string) =>
           contiguous = end
         }
         writeFileSync(markFile, String(Math.min(contiguous, head - reorgMargin(pool.chainId))))
-        process.stderr.write(`\r  block ${contiguous} / ${head}   leaves ${have} / ${want}   range ${chunk}      `)
+        if (process.stderr.isTTY) process.stderr.write(`\r\x1b[KBlock ${contiguous}/${head}  Leaves ${have}/${want}`)
         if (id >= workers) return
       }
     }
     await Promise.all(Array.from({ length: SYNC_CONCURRENCY }, (_, id) => worker(id)))
-    process.stderr.write('\n')
+    if (process.stderr.isTTY) process.stderr.write('\r\x1b[K')
     if (failure !== undefined) {
-      const why = isTransientRpcError(failure)
-        ? 'the RPC keeps refusing (rate limit or outage)'
-        : 'this RPC cannot serve these logs (no archive data, or a fault on its side)'
-      throw new Error(
-        `eth_getLogs for blocks ${failedRange[0]}-${failedRange[1]} failed -- ${why}: ${(failure as Error).message}\n` +
-          '  progress is saved; run it again, or continue with another RPC',
-      )
+      throw new Error(`sync failed at blocks ${failedRange[0]}-${failedRange[1]}: ${(failure as Error).message}`)
     }
   }
 
@@ -484,7 +474,7 @@ export async function syncLeaves(net: RpcClient, pool: Pool, log: (s: string) =>
   // incomplete page (a flaky one does, now and then). The chain is the source
   // of truth -- rescan everything once, with the page size starting over.
   if (have < want) {
-    log('leaves are missing; rescanning from the deployment block')
+    log('Missing leaves. Rescanning pool.')
     chunk = LOG_CHUNK
     await scan(pool.deployedBlock)
   }
@@ -494,7 +484,7 @@ export async function syncLeaves(net: RpcClient, pool: Pool, log: (s: string) =>
   for (let i = 0; i < want; i++) {
     const l = leaves.get(i)
     if (l === undefined) {
-      throw new Error(`leaf ${i} is missing after syncing to block ${head}; try again later (the RPC may lag)`)
+      throw new Error(`missing leaf ${i} after syncing to block ${head}`)
     }
     ordered.push(l.commitment)
   }
@@ -519,12 +509,11 @@ export async function poolTree(net: RpcClient, pool: Pool, log: (s: string) => v
     try {
       prev = decodeTree(readFileSync(file))
     } catch {
-      log('tree cache unreadable; rebuilding')
+      log('Rebuilding unreadable tree cache')
     }
   }
   const before = prev && { n: prev.layers[0]!.length, root: prev.root }
-  if (!prev && leaves.length > 5000)
-    log(`building the Merkle tree over ${leaves.length} leaves (first time only, ~1 min) ...`)
+  if (!prev && leaves.length > 5000) log(`Building tree (${leaves.length} leaves)`)
   const tree = extendTree(prev, leaves)
   if (!before || before.n !== leaves.length || before.root !== tree.root) writeAtomic(file, encodeTree(tree))
   return tree
