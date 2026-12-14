@@ -78,12 +78,12 @@ const fromHex = (h: string) => hexToBytes(h.slice(2))
  * on it, or swallow what it carries.
  */
 async function requireNote(arg: string | undefined): Promise<string> {
-  if (arg === undefined) throw new UsageError('pass a note, or `-` and pipe it on stdin')
+  if (arg === undefined) throw new UsageError('expected a note or `-` for stdin')
   if (arg !== '-') return arg
-  if (process.stdin.isTTY) throw new UsageError('`-` reads the note from stdin, but nothing is piped in')
+  if (process.stdin.isTTY) throw new UsageError('pipe a note to stdin when using `-`')
   let s = ''
   for await (const chunk of process.stdin) s += chunk
-  if (!s.trim()) throw new UsageError('stdin was empty -- pipe the note in')
+  if (!s.trim()) throw new UsageError('empty note on stdin')
   return s.trim()
 }
 
@@ -95,7 +95,7 @@ async function requireNote(arg: string | undefined): Promise<string> {
 function checksummed(a: string): string {
   if (!addr.isValid(a)) {
     const hex = /^0x[0-9a-fA-F]{40}$/.test(a)
-    throw new UsageError(hex ? `${a} fails its EIP-55 checksum -- probably a typo` : `not an address: ${a}`)
+    throw new UsageError(hex ? `invalid EIP-55 checksum: ${a}` : `invalid address: ${a}`)
   }
   return addr.addChecksum(a)
 }
@@ -103,7 +103,7 @@ function checksummed(a: string): string {
 /** A whole number of base units (wei), or undefined if the flag was not given. */
 function baseUnits(flag: string, v: string | undefined): bigint | undefined {
   if (v === undefined) return undefined
-  if (!/^\d+$/.test(v)) throw new UsageError(`--${flag} must be a whole number of base units (wei), got '${v}'`)
+  if (!/^\d+$/.test(v)) throw new UsageError(`--${flag} requires whole base units, got '${v}'`)
   return BigInt(v)
 }
 
@@ -173,16 +173,13 @@ async function setup() {
   mkdirSync(ASSETS, { recursive: true })
   for (const [name, want] of Object.entries(ARTIFACTS)) {
     const file = join(ASSETS, name)
-    if (existsSync(file) && bytesToHex(sha256(readFileSync(file))) === want) {
-      log(`have ${name}`)
-      continue
-    }
-    log(`downloading ${name} ...`)
+    if (existsSync(file) && bytesToHex(sha256(readFileSync(file))) === want) continue
+    log(`Downloading ${name}`)
     const res = await fetch(`${RELEASE}/${name}`)
     if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`)
     const bytes = new Uint8Array(await res.arrayBuffer())
     const got = bytesToHex(sha256(bytes))
-    if (got !== want) throw new Error(`${name}: sha256 ${got} does not match the pinned ${want} -- refusing it`)
+    if (got !== want) throw new Error(`${name}: SHA-256 mismatch (got ${got}, expected ${want})`)
     writeFileSync(file, bytes)
   }
 }
@@ -247,8 +244,8 @@ async function verifyCmd(chain?: number) {
       )
     }
   }
-  if (bad) throw new Error(`${bad} pool(s) DO NOT match the chain -- do not use them`)
-  log(`all ${total} pools verified`)
+  if (bad) throw new Error(`${bad} of ${total} pools failed verification`)
+  log(`Verified ${total} pools`)
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +284,7 @@ async function depositPool(
   existing: Note | undefined,
 ): Promise<{ net: RpcClient; p: Pool; key: string }> {
   if (!existing) {
-    if (!key) throw new UsageError('usage: uragan deposit <pool>, or uragan deposit --note <note|->')
+    if (!key) throw new UsageError('usage: uragan deposit <pool> | --note <note|->')
     return { ...(await connectPool(key, chain, { wallet: true })), key }
   }
   const [name, p] = notePool(existing)
@@ -308,7 +305,7 @@ async function deposit(keyArg: string | undefined, chain: number | undefined, si
   const { net, p, key } = await depositPool(keyArg, chain, existing)
   await assertPool(net, p, key)
   if (existing && (await read(net, p.address, TORNADO.commitments, bytes32(existing.commitment)))) {
-    throw new UsageError('that note is deposited already -- `uragan status` says whether it is still unspent')
+    throw new UsageError('note already deposited. Check `uragan status`.')
   }
   const signer = await makeSigner(net, p.chainId, sig)
   const amount = parseUnits(p.amount, p.decimals)
@@ -322,10 +319,10 @@ async function deposit(keyArg: string | undefined, chain: number | undefined, si
       // USDT, among others, reverts when one non-zero allowance is changed to
       // another; a deposit that failed after approving leaves exactly that.
       if (allowance > 0n) {
-        log(`resetting the ${p.symbol} allowance to 0 first ...`)
+        log(`Resetting ${p.symbol} allowance`)
         await signer.send({ to: p.tokenAddress, data: ERC20.approve.encodeInput({ spender, amount: 0n }) })
       }
-      log(`approving ${p.amount} ${p.symbol} ...`)
+      log(`Approving ${p.amount} ${p.symbol}`)
       await signer.send({ to: p.tokenAddress, data: ERC20.approve.encodeInput({ spender, amount }) })
     }
   }
@@ -354,7 +351,7 @@ async function deposit(keyArg: string | undefined, chain: number | undefined, si
       data: hexBytes(call.data),
     })
   } catch (e) {
-    throw new UsageError(`the deposit would fail, nothing was sent: ${(e as Error).message}`)
+    throw new UsageError(`deposit simulation failed: ${(e as Error).message}`)
   }
 
   // Persist the note BEFORE broadcasting. A funded deposit whose note is lost
@@ -362,17 +359,13 @@ async function deposit(keyArg: string | undefined, chain: number | undefined, si
   // passed with --note counts too: piped from `uragan note`, it is nowhere else.
   const saved = saveNote(n, p, key)
   if (!existing) out(n.note)
-  log(
-    saved.fresh
-      ? `note saved to ${saved.file} -- back it up. Without it the funds are GONE.`
-      : `the note is saved already, in ${saved.file}`,
-  )
+  log(saved.fresh ? `Note saved. Back up ${saved.file}` : `Note: ${saved.file}`)
 
-  log(`depositing ${p.amount} ${p.symbol} into ${p.address} from ${signer.address} ...`)
+  log(`Depositing ${p.amount} ${p.symbol} on ${chainName(p.chainId)} from ${signer.address}`)
   try {
-    log(`deposited: ${await signer.send(call)}`)
+    log(`Deposited: ${await signer.send(call)}`)
   } catch (e) {
-    throw new Error(`deposit failed or unconfirmed: ${(e as Error).message}\n  check with: uragan status <note>`)
+    throw new Error(`deposit failed or unconfirmed: ${(e as Error).message}\nCheck \`uragan status\` before retrying.`)
   }
 }
 
@@ -440,7 +433,7 @@ async function scanNotes(): Promise<{
   )
   results.forEach((r, i) => {
     if (r.status === 'rejected') {
-      log(`${chainName(chains[i]!)}: ${(r.reason as Error).message} -- its notes show as unknown`)
+      log(`${chainName(chains[i]!)} status unavailable: ${(r.reason as Error).message}`)
     }
   })
   return { dir, rows, readable }
@@ -449,7 +442,7 @@ async function scanNotes(): Promise<{
 /** Every saved note at a glance -- mostly: is anything still unspent? */
 async function statusAll() {
   const { dir, rows, readable } = await scanNotes()
-  if (!rows.length) throw new UsageError(`no notes in ${dir} -- pass a note, or \`-\` and pipe it on stdin`)
+  if (!rows.length) throw new UsageError(`no notes in ${dir}`)
   const width = Math.max(4, ...rows.map((r) => r.file.length))
   out(`${'NOTE'.padEnd(width)} ${'POOL'.padEnd(14)} ${'CHAIN'.padEnd(10)} STATE`)
   for (const r of rows) {
@@ -461,8 +454,7 @@ async function statusAll() {
   }
   const count = (state: string) => readable.filter((r) => r.state === state).length
   log(
-    `${rows.length} notes in ${dir}: ${count('unspent')} unspent, ${count('spent')} spent, ` +
-      `${count('not deposited')} never deposited`,
+    `${rows.length} total, ${count('unspent')} unspent, ${count('spent')} spent, ${count('not deposited')} not deposited`,
   )
 }
 
@@ -478,9 +470,7 @@ async function clear(dryRun = false) {
     if (!dryRun) rmSync(join(dir, r.file))
     out(`${dryRun ? 'would remove' : 'removed'} ${r.file}  (${r.key} on ${chainName(r.pool.chainId)})`)
   }
-  log(
-    `${spent.length} spent note(s) ${dryRun ? 'to remove' : 'removed'}; ${rows.length - spent.length} other(s) kept in ${dir}`,
-  )
+  log(`${spent.length} ${dryRun ? 'to remove' : 'removed'}, ${rows.length - spent.length} kept`)
 }
 
 async function status(noteArg: string | undefined) {
@@ -502,8 +492,6 @@ async function status(noteArg: string | undefined) {
   out(`anonymity set ${total} deposits`)
   const idx = [...cachedLeaves(p)].find(([, c]) => c === n.commitment)?.[0]
   if (idx !== undefined) out(`leaf index    ${idx}  (${Number(total) - idx - 1} deposits since)`)
-  else if (deposited)
-    log(`(run \`uragan sync ${key} --chain ${chainName(p.chainId).toLowerCase()}\` to see the leaf index)`)
 }
 
 // ---------------------------------------------------------------------------
@@ -532,8 +520,7 @@ async function relayerStatus(url: string): Promise<RelayerStatus> {
  */
 async function pickRelayer(chainId: number): Promise<Relayer & { st: RelayerStatus }> {
   const all = defaultRelayers(chainId)
-  if (!all.length)
-    throw new UsageError(`no default relayers for ${chainName(chainId)} -- pass --relayer URL, or --self`)
+  if (!all.length) throw new UsageError(`no default relayers for ${chainName(chainId)}; use --relayer or --self`)
   const usable = (
     await Promise.all(
       all.map(async (r) => {
@@ -550,9 +537,7 @@ async function pickRelayer(chainId: number): Promise<Relayer & { st: RelayerStat
     )
   ).filter((r) => r !== undefined)
   if (!usable.length) {
-    throw new UsageError(
-      `none of the ${all.length} default relayers for ${chainName(chainId)} is usable right now -- pass --relayer URL, or --self`,
-    )
+    throw new UsageError(`no available relayers for ${chainName(chainId)}; use --relayer or --self`)
   }
   const min = Math.min(...usable.map((r) => r.cut))
   const cheapest = usable.filter((r) => r.cut === min)
@@ -563,14 +548,13 @@ async function pickRelayer(chainId: number): Promise<Relayer & { st: RelayerStat
 function relayerFee(p: Pool, st: RelayerStatus, gasPrice: bigint, refund: bigint): bigint {
   const amount = parseUnits(p.amount, p.decimals)
   const cut = Number(st.tornadoServiceFee ?? 0)
-  if (!Number.isFinite(cut) || cut < 0)
-    throw new UsageError(`relayer advertises a nonsensical fee: ${st.tornadoServiceFee}`)
+  if (!Number.isFinite(cut) || cut < 0) throw new UsageError(`invalid relayer fee: ${st.tornadoServiceFee}`)
   const feePercent = (amount * BigInt(Math.round(cut * 1e6))) / 100_000_000n
   const expense = gasPrice * 500_000n
   if (!p.tokenAddress) return expense + feePercent
   const price = st.ethPrices?.[p.currency]
   if (!price || !/^\d+$/.test(price) || BigInt(price) === 0n) {
-    throw new UsageError(`relayer publishes no usable ETH price for ${p.currency}; pass --fee`)
+    throw new UsageError(`missing ${p.currency}/ETH price; pass --fee`)
   }
   return ((expense + refund) * 10n ** BigInt(p.decimals)) / BigInt(price) + feePercent
 }
@@ -606,9 +590,9 @@ async function submitViaRelayer(
     // not JSON; reported below
   }
   if (!res.ok || !reply.id) {
-    throw new Error(`relayer rejected the withdrawal (HTTP ${res.status}): ${reply.error ?? text.slice(0, 300)}`)
+    throw new Error(`relayer rejected withdrawal (HTTP ${res.status}): ${String(reply.error ?? text).slice(0, 300)}`)
   }
-  log(`relayer job ${reply.id}`)
+  log(`Job: ${reply.id}`)
 
   const deadline = Date.now() + 30 * 60_000
   let unreachable = 0
@@ -627,13 +611,13 @@ async function submitViaRelayer(
         if (++unreachable >= 10) break
         continue
       }
-      if (job.status !== last) {
+      if (process.stderr.isTTY && job.status !== last) {
         last = job.status ?? '?'
-        process.stderr.write(`\r  relayer: ${last}          `)
+        process.stderr.write(`\r\x1b[KRelayer: ${last}`)
       }
       if (job.status === 'FAILED') {
         if (await spent()) return job.txHash ?? '(spent; relayer reported failure)'
-        throw new Error(`relayer failed: ${job.failedReason ?? 'no reason given'} -- the note is NOT spent`)
+        throw new Error(`relayer failed (note unspent): ${job.failedReason ?? 'unknown reason'}`)
       }
       // Look, don't wait: a relayer that bumps gas replaces the transaction,
       // and the job then carries the new hash.
@@ -643,18 +627,16 @@ async function submitViaRelayer(
           const ok = BigInt(receipt.status) === 1n
           const isSpent = await spent()
           if (ok && isSpent) return job.txHash
-          if (!ok && isSpent) return `(spent by another transaction; the relayer's ${job.txHash} reverted)`
-          if (!ok) throw new Error(`the relayer's transaction ${job.txHash} reverted -- the note is NOT spent`)
+          if (!ok && isSpent) return `(spent elsewhere; ${job.txHash} reverted)`
+          if (!ok) throw new Error(`transaction ${job.txHash} reverted; note unspent`)
         }
       }
     }
   } finally {
-    if (last) process.stderr.write('\n')
+    if (last) process.stderr.write('\r\x1b[K')
   }
-  if (await spent()) return '(spent; the relayer never reported the transaction)'
-  throw new Error(
-    `could not confirm job ${reply.id} with ${base}. The note is not spent yet -- check \`uragan status\` before retrying.`,
-  )
+  if (await spent()) return '(spent; no transaction hash)'
+  throw new Error(`job ${reply.id} unconfirmed; note unspent. Check \`uragan status\` before retrying.`)
 }
 
 type WithdrawOpts = SignerOpts & {
@@ -680,14 +662,14 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
   const explicitFee = baseUnits('fee', o.fee)
   const refund = baseUnits('refund', o.refund) ?? 0n
   if (explicitFee !== undefined && (o.self || safe)) {
-    throw new UsageError('--fee only applies with a relayer; with --self or --safe there is no one to pay')
+    throw new UsageError('--fee requires a relayer')
   }
 
   const n = parseNote(await requireNote(noteArg))
   const recipient = checksummed(recipientArg)
   const [, p] = notePool(n)
   // The contract requires msg.value == refund; ETH pools only accept 0.
-  if (refund !== 0n && !p.tokenAddress) throw new UsageError('ETH pools require --refund 0 (refund is for token pools)')
+  if (refund !== 0n && !p.tokenAddress) throw new UsageError('--refund requires a token pool')
   const amount = parseUnits(p.amount, p.decimals)
   const { net } = await connect(p.chainId, { wallet: true })
   // Resolve a --self or --safe signer, and the Safe, before syncing and
@@ -697,7 +679,7 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
   // note already: both cannot execute, and behind it this one could only revert.
   const queue = safe ? await safeQueue(net, p.chainId, safe) : undefined
   const same = queue && queuedWith(queue, n.nullifierHash)
-  if (same) log(`this note has a proposal waiting at nonce ${same.nonce} already; this one takes its place`)
+  if (same) log(`Existing Safe proposal at nonce ${same.nonce}`)
   const nonce = queue && (same ? same.nonce : nextNonce(queue))
 
   const [spent, deposited] = await Promise.all([
@@ -705,13 +687,14 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
     read(net, p.address, TORNADO.commitments, bytes32(n.commitment)),
   ])
   if (spent) throw new UsageError('note already spent')
-  if (!deposited) throw new UsageError('commitment not on chain -- was the deposit mined?')
+  if (!deposited) throw new UsageError('deposit not found on chain')
 
   let relayer = ADDRESS_ZERO
   let fee = 0n
   let relayerUrl: string | undefined
   if (!o.self && !safe) {
     let st: RelayerStatus
+    let name: string | undefined
     if (o.relayer) {
       relayerUrl = o.relayer
       st = await relayerStatus(o.relayer)
@@ -719,12 +702,10 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
       const picked = await pickRelayer(p.chainId)
       relayerUrl = picked.url
       st = picked.st
-      log(`picked ${picked.name} (${picked.url}), the cheapest default relayer answering`)
+      name = picked.name
     }
     if (st.netId !== undefined && Number(st.netId) !== p.chainId) {
-      throw new UsageError(
-        `relayer ${relayerUrl} serves ${chainName(Number(st.netId))} (${st.netId}), but this note is for ${chainName(p.chainId)} (${p.chainId})`,
-      )
+      throw new UsageError(`relayer is on ${chainName(Number(st.netId))}, expected ${chainName(p.chainId)}`)
     }
     relayer = checksummed(st.rewardAccount)
     if (explicitFee !== undefined) {
@@ -738,15 +719,13 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
       if (bps > BigInt(Math.round(o.maxFeePercent * 100))) {
         const pct = (Number(bps) / 100).toFixed(2)
         throw new UsageError(
-          `relayer fee ${formatUnits(fee, p.decimals)} ${p.symbol} is ${pct}% of the amount, above --max-fee-percent ` +
-            `${o.maxFeePercent}. Pass --max-fee-percent ${Math.ceil(Number(pct))} to accept it, or set --fee yourself.`,
+          `relayer fee ${formatUnits(fee, p.decimals)} ${p.symbol} (${pct}%) exceeds ${o.maxFeePercent}% cap`,
         )
       }
     }
-    if (fee >= amount) throw new UsageError(`relayer fee ${fee} is not below the amount ${amount}`)
-    log(
-      `relayer ${relayer}, fee ${formatUnits(fee, p.decimals)} ${p.symbol} (${(Number((fee * 10_000n) / amount) / 100).toFixed(2)}%)`,
-    )
+    if (fee >= amount) throw new UsageError(`relayer fee ${fee} must be below ${amount}`)
+    const pct = (Number((fee * 10_000n) / amount) / 100).toFixed(2)
+    log(`Relayer: ${name ?? relayer} (fee: ${formatUnits(fee, p.decimals)} ${p.symbol}, ${pct}%)`)
   }
 
   // The contract accepts only its last 100 roots. If ours is not among them the
@@ -755,24 +734,20 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
   const known = (root: bigint) => read(net, p.address, TORNADO.isKnownRoot, bytes32(root))
   let tree = await poolTree(net, p, log)
   if (!(await known(tree.root))) {
-    log(`computed root ${hex32(tree.root)} is not one the pool knows; resyncing its leaves from scratch`)
+    log('Unknown root. Resyncing pool.')
     dropCache(p)
     tree = await poolTree(net, p, log)
     if (!(await known(tree.root))) {
-      throw new Error(
-        `computed root ${hex32(tree.root)} is still unknown on-chain after a full resync -- the RPC may lag or be ` +
-          'wrong; try again later, or another --rpc-url',
-      )
+      throw new Error(`unknown root after resync: ${hex32(tree.root)}. Try another --rpc-url.`)
     }
   }
   const index = tree.layers[0]!.indexOf(n.commitment)
   if (index < 0) throw new Error('commitment missing from the synced leaves')
-  log(`leaf ${index} of ${tree.layers[0]!.length}`)
 
   const path = treePath(tree, index)
   // Exactly the public inputs the contract derives from the withdraw() arguments.
   const inputs = [tree.root, n.nullifierHash, BigInt(recipient), BigInt(relayer), fee, refund]
-  log('computing witness ...')
+  log('Generating proof')
   const w = witness({
     root: inputs[0],
     nullifierHash: inputs[1],
@@ -785,20 +760,18 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
     pathElements: path.pathElements,
     pathIndices: path.pathIndices,
   })
-  log(`proving on ${o.threads} threads ...`)
   const proof = await prove(w, o.threads)
 
   // Check with the verifier the pool calls, fed the inputs the contract will
   // compute -- not the prover's echo of them -- before any gas is spent.
   if (proof.publicSignals.length !== 6 || proof.publicSignals.some((s, i) => s !== inputs[i])) {
-    throw new Error('the proof commits to different public inputs than the withdraw arguments -- aborting')
+    throw new Error('proof inputs do not match withdrawal')
   }
   const proofBytes = fromHex(proof.proof)
   const verifierAt = await read(net, p.address, TORNADO.verifier)
   if (!(await read(net, verifierAt, VERIFIER.verifyProof, { proof: proofBytes, input: inputs as never }))) {
-    throw new Error('proof rejected by the on-chain verifier -- aborting')
+    throw new Error('on-chain verifier rejected proof')
   }
-  log('proof verified by the pool verifier')
 
   const args = {
     _proof: proofBytes,
@@ -846,12 +819,12 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
       },
       n.nullifierHash,
     )
-    log(`withdrawn: ${hash}`)
+    log(`Withdrawn: ${hash}`)
     return
   }
 
   if (safe && nonce !== undefined) {
-    log(`proposing to Safe ${safe} as ${signer!.address}`)
+    log(`Proposing to Safe ${safe} as ${signer!.address}`)
     const proposed = await proposeSafeTx({
       net,
       chainId: p.chainId,
@@ -860,13 +833,13 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
       call: { to: target, value: refund, data: calldata },
       nonce,
     })
-    log(`proposed ${proposed.safeTxHash} at nonce ${nonce}; the owners confirm and execute it at ${proposed.queue}`)
-    log('the note stays unspent until then -- `uragan status` shows when it is spent')
+    log(`Proposed (nonce ${nonce}): ${proposed.safeTxHash}`)
+    log(proposed.queue)
     return
   }
 
-  log(`submitting from ${signer!.address} -- this links that address to the withdrawal`)
-  log(`withdrawn: ${await signer!.send({ to: target, value: refund, data: calldata })}`)
+  log(`Public sender: ${signer!.address}`)
+  log(`Withdrawn: ${await signer!.send({ to: target, value: refund, data: calldata })}`)
 }
 
 /** The /status of the relayers given, else of the default relayers on --chain, or on every chain. */
@@ -892,40 +865,38 @@ async function relayers(urls: string[], chain?: number) {
 }
 
 // ---------------------------------------------------------------------------
-const HELP = `uragan -- Tornado Cash from the command line
+const HELP = `uragan <command> [options]
 
-  setup                        fetch circuit and keys, check their pinned sha256
-  pools                        every pool, with live deposit counts
-  verify                       re-check every pool address on-chain
-  note <pool>                  generate a note offline (no transaction)
-  deposit <pool>               generate a note and deposit; --note <note|-> deposits one
-                               you already hold, e.g. after an attempt that failed (the note
-                               names its pool and chain; it is saved first, like a new one)
-  sync <pool>                  pull Deposit events into the leaf cache
-  status [note|-]              deposited? spent? leaf index? (no note: every saved note)
-  clear                        delete saved notes the chain says are spent (--dry-run: list them)
-  withdraw <note|-> <to>       [--relayer URL] [--fee WEI] | --self | --safe SAFE
-                               [--refund WEI] [--dry-run]. No --relayer: the cheapest default
-                               relayer that answers. --safe: propose it to that Safe's owners
-  relayers [url...]            query relayer /status endpoints (default: the built-in list)
+  setup                        download and verify circuit and keys
+  pools                        list pools and deposit counts
+  verify                       check pools on-chain
+  note <pool>                  generate a note offline
+  deposit <pool>               deposit with a new note
+  deposit --note <note|->      deposit an existing note
+  sync <pool>                  cache deposit events
+  status [note|-]              check one note or all saved notes
+  clear [--dry-run]            delete spent notes or preview deletions
+  withdraw <note|-> <to>       use the cheapest available default relayer
+       --relayer URL           choose a relayer
+       --self | --safe SAFE    submit directly or propose to a Safe
+       --fee N                 override relayer fee in base units
+       --max-fee-percent N     automatic fee cap (default: 5%)
+       --refund WEI            native refund for token pools
+       --threads N             prover threads (default: all cores)
+       --dry-run               print calldata without sending
+  relayers [url...]            list relayer status and fees
 
-  --chain NAME                 the chain a <pool> is on: ethereum (default), optimism, polygon, arbitrum.
-                               Notes carry their own chain
-  --rpc-url URL                your own RPC instead of the public default -- a node, or a
-                               wallet, which then also signs. Without --chain, its chain is used
-  --max-fee-percent N          refuse a relayer-computed fee above N% of the amount (default 5)
-  --threads N                  prover threads (default: all cores)
+  --chain NAME                 ethereum (default), optimism, polygon, arbitrum
+  --rpc-url URL                use this RPC and its chain unless --chain is set
 
-signing (deposit, withdraw --self, and the proposer for --safe) -- a local key, or else a wallet:
-  --private-key PK             sign locally (visible in ps while running; prefer the env var)
-  URAGAN_PRIVATE_KEY           the same, from the environment
+signing (default: wallet at --rpc-url or Frame at ${FRAME_RPC}):
+  --from ADDR                  select wallet account
+  --private-key PK             visible in argv; prefer URAGAN_PRIVATE_KEY
   --account NAME               cast keystore (~/.foundry/keystores/NAME)
-  --keystore FILE              any V3 keystore; password from URAGAN_KEYSTORE_PASSWORD or a prompt
-  (no key)                     a wallet signs: the one at --rpc-url, else Frame at
-                               ${FRAME_RPC}. --from ADDR picks the account
+  --keystore FILE              V3 keystore (URAGAN_KEYSTORE_PASSWORD or prompt)
 
 env: URAGAN_HOME, URAGAN_CHUNK, URAGAN_INSTANCES, URAGAN_ASSETS
-Pass \`-\` for a note to read it from stdin, keeping it out of argv and shell history.`
+Use \`-\` to read a note from stdin. Notes specify their own chain.`
 
 const OPTIONS = {
   relayer: { type: 'string' },
@@ -987,7 +958,7 @@ try {
     help: () => out(HELP),
   }
   const name = v.help ? 'help' : cmd
-  if (!Object.hasOwn(commands, name)) throw new UsageError(`unknown command '${name}'\n\n${HELP}`)
+  if (!Object.hasOwn(commands, name)) throw new UsageError(`unknown command '${name}'. See \`uragan --help\``)
   // Flags only some commands read. Anywhere else they would be dropped
   // silently -- and --note on status would turn a query about one note into
   // one about every saved note.

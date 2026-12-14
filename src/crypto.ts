@@ -180,7 +180,7 @@ let checked = false
 export function assertPrimitives(): void {
   if (checked) return
   const bad = KNOWN_ANSWERS.filter(([, got, want]) => got() !== want).map(([name]) => name)
-  if (bad.length) throw new Error(`crypto self-check failed (${bad.join(', ')}): a dependency is broken, no note made`)
+  if (bad.length) throw new Error(`crypto self-check failed: ${bad.join(', ')}`)
   checked = true
 }
 
