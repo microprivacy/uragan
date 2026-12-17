@@ -499,6 +499,7 @@ async function status(noteArg: string | undefined) {
 // ---------------------------------------------------------------------------
 type RelayerStatus = {
   rewardAccount: string
+  version?: string
   netId?: number
   tornadoServiceFee?: number | string
   ethPrices?: Record<string, string>
@@ -544,13 +545,27 @@ async function pickRelayer(chainId: number): Promise<Relayer & { st: RelayerStat
   return cheapest[Math.floor(Math.random() * cheapest.length)]!
 }
 
-/** tornado-cli's fee formula: 500k gas at the current price, plus the relayer's cut of the amount. */
-function relayerFee(p: Pool, st: RelayerStatus, gasPrice: bigint, refund: bigint): bigint {
+async function estimateRelayerFee(net: RpcClient, p: Pool, st: RelayerStatus, refund: bigint) {
   const amount = parseUnits(p.amount, p.decimals)
   const cut = Number(st.tornadoServiceFee ?? 0)
   if (!Number.isFinite(cut) || cut < 0) throw new UsageError(`invalid relayer fee: ${st.tornadoServiceFee}`)
   const feePercent = (amount * BigInt(Math.round(cut * 1e6))) / 100_000_000n
-  const expense = gasPrice * 500_000n
+  const fees = await net.fees()
+  let gasPrice = fees.type === 'eip1559' ? fees.maxFeePerGas : fees.gasPrice
+  let gasLimit = 500_000n
+  if (p.chainId === 137 && st.version?.startsWith('5.')) {
+    // @tornado/tornado-oracles 3.3.0, TornadoFeeOracleV5: Polygon bumps
+    // base + tip together. The proof commits to the fee, so we can't
+    // estimateGas yet. Recent Polygon relay limits reach 557k with the
+    // worker's 10% margin (~506k before margin). Round up to 510k and
+    // apply the oracle's 30% user margin instead of its stale 390k fallback.
+    if (fees.type === 'eip1559') {
+      const tip = fees.maxPriorityFeePerGas < 50_000_000n ? 50_000_000n : fees.maxPriorityFeePerGas
+      gasPrice = ((fees.baseFee + tip) * 130n) / 100n
+    }
+    gasLimit = (510_000n * 130n) / 100n
+  }
+  const expense = gasPrice * gasLimit
   if (!p.tokenAddress) return expense + feePercent
   const price = st.ethPrices?.[p.currency]
   if (!price || !/^\d+$/.test(price) || BigInt(price) === 0n) {
@@ -572,6 +587,8 @@ async function submitViaRelayer(
   url: string,
   body: object,
   nullifierHash: bigint,
+  fee: bigint,
+  refund: bigint,
 ): Promise<string> {
   const spent = () => read(net, p.address, TORNADO.isSpent, bytes32(nullifierHash))
   const base = relayerBase(url)
@@ -617,7 +634,27 @@ async function submitViaRelayer(
       }
       if (job.status === 'FAILED') {
         if (await spent()) return job.txHash ?? '(spent; relayer reported failure)'
-        throw new Error(`relayer failed (note unspent): ${job.failedReason ?? 'unknown reason'}`)
+        const reason = job.failedReason || job.error || 'unknown reason'
+        if (/provided fee is not enough|fee (?:is )?too low|insufficient fee/i.test(reason)) {
+          // The job gives no minimum. A fresh estimate can explain a shortfall,
+          // but cannot establish what gas price the relayer used.
+          const current = await relayerStatus(url)
+            .then((st) => estimateRelayerFee(net, p, st, refund))
+            .catch(() => undefined)
+          const display = (value: bigint) => `${formatUnits(value, p.decimals)} ${p.symbol}`
+          let detail = 'Could not refresh the fee estimate. Try another --relayer URL.'
+          if (current !== undefined) {
+            detail = `Current CLI estimate: ${display(current)}. `
+            detail +=
+              current > fee
+                ? `The submitted fee is ${display(current - fee)} below that estimate. Retry withdraw without --fee.`
+                : 'The relayer required more than the CLI estimate. Retry with a higher --fee (base units).'
+          }
+          throw new Error(
+            `the relayer rejected ${display(fee)} as too low without reporting its minimum. The note is unspent.\n${detail}`,
+          )
+        }
+        throw new Error(`relayer failed (note unspent): ${reason}`)
       }
       // Look, don't wait: a relayer that bumps gas replaces the transaction,
       // and the job then carries the new hash.
@@ -711,8 +748,7 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
     if (explicitFee !== undefined) {
       fee = explicitFee
     } else {
-      const fees = await net.fees()
-      fee = relayerFee(p, st, fees.type === 'eip1559' ? fees.maxFeePerGas : fees.gasPrice, refund)
+      fee = await estimateRelayerFee(net, p, st, refund)
       // The inputs to that formula are the relayer's own claims. Refuse a fee
       // above the cap unless the user raises it knowingly.
       const bps = (fee * 10_000n) / amount
@@ -818,6 +854,8 @@ async function withdraw(noteArg: string | undefined, recipientArg: string | unde
         args: [hex32(tree.root), hex32(n.nullifierHash), recipient, relayer, hex32(fee), hex32(refund)],
       },
       n.nullifierHash,
+      fee,
+      refund,
     )
     log(`Withdrawn: ${hash}`)
     return
